@@ -1,7 +1,6 @@
 import { msg, useGT, useMessages } from "gt-react";
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { hidesToolActivity } from "@t3tools/client-runtime/work-log/presentation";
-import { backgroundWorkNeedsUserAction } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { m } from "~/i18n/messages";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -81,7 +80,7 @@ import {
   useOrchestrationCommand,
 } from "../../state/use-orchestration-command";
 import {
-  backgroundWorkNowItem,
+  backgroundWorkNowItems,
   childInputNowItem,
   goalNowItem,
   runStopNowItem,
@@ -130,8 +129,8 @@ interface ThreadLifecycleInput {
   readonly isWorking: boolean;
   /** Also true while the server prepares, starts, or queues a run this client did not send. */
   readonly runIsLive: boolean;
-  readonly pendingBackgroundTasks: Parameters<typeof backgroundWorkNowItem>[0]["tasks"];
-  readonly turnItems: Parameters<typeof backgroundWorkNowItem>[0]["turnItems"];
+  readonly pendingBackgroundTasks: Parameters<typeof backgroundWorkNowItems>[0]["tasks"];
+  readonly turnItems: Parameters<typeof backgroundWorkNowItems>[0]["turnItems"];
   readonly activePendingApproval: PendingThreadRequests["activePendingApproval"];
   readonly activePendingUserInput: PendingThreadRequests["activePendingUserInput"];
   readonly localCheckoutBranchMismatch: {
@@ -447,8 +446,6 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
   const hideToolActivity = useClientSettings((settings) =>
     hidesToolActivity(settings.toolCallVisibility),
   );
-  const hideBackgroundWork =
-    hideToolActivity && !backgroundWorkNeedsUserAction(activeBackgroundTasks);
   const [backgroundWorkStops, setBackgroundWorkStops] = useState<
     Record<string, BackgroundWorkStopRequest | undefined>
   >({});
@@ -660,23 +657,23 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
           onForceStop: () => void forceStop.forceStopThread(activeThread.id, runStop.runId),
         })
       : null;
-  const backgroundWorkNow =
-    activeThread && !hideBackgroundWork
-      ? backgroundWorkNowItem(
-          {
-            environmentId,
-            threadId: activeThread.id,
-            tasks: activeBackgroundTasks,
-            turnItems,
-            // Interrupt stops the active run first, not this work; the composer owns that Stop.
-            stopDisabled: runIsLive || !canOperateThread || isStoppingBackgroundWork,
-            stopping: isStoppingBackgroundWork,
-            onStop: handleStopBackgroundWorkStable,
-            onOpenThread: onOpenRelatedThreadStable,
-          },
-          messages,
-        )
-      : null;
+  const backgroundWorkNow = activeThread
+    ? backgroundWorkNowItems(
+        {
+          environmentId,
+          threadId: activeThread.id,
+          tasks: activeBackgroundTasks,
+          hideBackground: hideToolActivity,
+          turnItems,
+          // Interrupt stops the active run first, not this work; the composer owns that Stop.
+          stopDisabled: runIsLive || !canOperateThread || isStoppingBackgroundWork,
+          stopping: isStoppingBackgroundWork,
+          onStop: handleStopBackgroundWorkStable,
+          onOpenThread: onOpenRelatedThreadStable,
+        },
+        messages,
+      )
+    : null;
   // The relative times read the clock; nowMinute re-renders them on the minute.
   const snoozedUntil = activeThreadShell?.snoozedUntil ?? null;
   const settledAt = activeThreadShell?.settledAt ?? null;
@@ -804,12 +801,19 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     acknowledgeActiveThreadWoke,
     activeBranchMismatchKey,
     // A Stop that went unanswered needs the user; one in progress is the thread's work.
-    attentionNow: runStop?.state === "unresponsive" ? runStopNow : childInputNow,
-    workNow: runStop?.state === "stopping" ? runStopNow : backgroundWorkNow,
+    attentionNow:
+      runStop?.state === "unresponsive"
+        ? runStopNow
+        : (backgroundWorkNow?.userAction ?? childInputNow),
+    workNow: runStop?.state === "stopping" ? runStopNow : (backgroundWorkNow?.background ?? null),
     // Without the background row, its Stop belongs in the composer once the live turn ends.
     isStoppingBackgroundWork,
     stopBackgroundFromComposer:
-      hideBackgroundWork && activeBackgroundTasks.length > 0 && !runIsLive && canOperateThread
+      hideToolActivity &&
+      !backgroundWorkNow?.userAction &&
+      activeBackgroundTasks.length > 0 &&
+      !runIsLive &&
+      canOperateThread
         ? handleStopBackgroundWorkStable
         : null,
     childInputNow,
