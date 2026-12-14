@@ -38,7 +38,7 @@ function commandBasename(commandPath: string): string {
 function isKiloInstance(instance: { readonly config: AcpRegistrySettings | undefined }): boolean {
   const settings = instance.config;
   if (settings === undefined) return false;
-  if (settings.agentId === "kilo") return true;
+  if (settings.source === "registry" && settings.agentId === "kilo") return true;
   return (
     settings.source === "local" && KILO_COMMAND_PATTERN.test(commandBasename(settings.commandPath))
   );
@@ -107,29 +107,33 @@ interface CachedRootScan {
 
 const rootScanCache = new Map<string, CachedRootScan>();
 
+interface KiloScanRoot {
+  readonly directory: string;
+  /** Set from KILO_DB: scan only this database file instead of every kilo*.db. */
+  readonly database: string | null;
+  /** Stable identity for caching and source reporting. */
+  readonly identity: string;
+}
+
 const readKiloUsage = Effect.fn("readKiloUsage")(function* (
-  root: string,
+  root: KiloScanRoot,
   sinceMs: number,
 ): Effect.fn.Return<KiloUsageReadResult, never, FileSystem.FileSystem | Path.Path> {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const files: { path: string; records: UsageRecord[] }[] = [];
-  const seen = new Set<string>();
   let partial = false;
   const append = (records: UsageRecord[], record: UsageRecord | null) => {
     if (record === null || record.timestampMs < sinceMs) return;
-    if (record.dedupeKey !== null) {
-      if (seen.has(record.dedupeKey)) return;
-      seen.add(record.dedupeKey);
-    }
     records.push(record);
   };
 
-  const databases = yield* fileSystem.readDirectory(root).pipe(
+  const databases = yield* fileSystem.readDirectory(root.directory).pipe(
     Effect.map((names) =>
-      names
-        .filter((name) => KILO_DB_NAME_PATTERN.test(name))
-        .sort((a, b) => (a === "kilo.db" ? -1 : b === "kilo.db" ? 1 : a.localeCompare(b))),
+      (root.database === null
+        ? names.filter((name) => KILO_DB_NAME_PATTERN.test(name))
+        : names.filter((name) => name === root.database)
+      ).sort((a, b) => (a === "kilo.db" ? -1 : b === "kilo.db" ? 1 : a.localeCompare(b))),
     ),
     Effect.catchTags({
       PlatformError: (cause) => {
@@ -140,7 +144,7 @@ const readKiloUsage = Effect.fn("readKiloUsage")(function* (
   );
 
   for (const name of databases) {
-    const file = { path: path.join(root, name), records: [] as UsageRecord[] };
+    const file = { path: path.join(root.directory, name), records: [] as UsageRecord[] };
     files.push(file);
     let missingTables = false;
     yield* Effect.gen(function* () {
@@ -201,7 +205,9 @@ const readKiloUsage = Effect.fn("readKiloUsage")(function* (
     }).pipe(
       (read) => Effect.flatMap(SqlClient.SqlClient, (sql) => sql.withTransaction(read)),
       NodeSqliteClient.readOnly,
-      Effect.provide(NodeSqliteClient.layer({ filename: file.path, readonly: true })),
+      Effect.provide(
+        NodeSqliteClient.layer({ filename: file.path, readonly: true, readerWorker: true }),
+      ),
       Effect.catchTags({
         SqlError: () => {
           partial = true;
@@ -226,8 +232,21 @@ const resolveKiloDataDirs = Effect.fn("resolveKiloDataDirs")(function* (
     dataHome && path.isAbsolute(dataHome) ? dataHome : path.join(homeDirectory, ".local", "share"),
     "kilo",
   );
+  const configured = environment["KILO_DB"]?.trim();
+  // KILO_DB overrides the database file; relative values sit under the data directory.
+  if (configured && configured !== ":memory:") {
+    const target = path.isAbsolute(configured) ? configured : path.join(root, configured);
+    const resolved = path.resolve(expandHomePath(target, homeDirectory));
+    const directory = path.dirname(resolved);
+    const canonicalDirectory = yield* fileSystem
+      .realPath(directory)
+      .pipe(Effect.orElseSucceed(() => directory));
+    const identity = path.join(canonicalDirectory, path.basename(resolved));
+    return [{ directory: canonicalDirectory, database: path.basename(resolved), identity }];
+  }
   const resolved = path.resolve(expandHomePath(root, homeDirectory));
-  return [yield* fileSystem.realPath(resolved).pipe(Effect.orElseSucceed(() => resolved))];
+  const canonical = yield* fileSystem.realPath(resolved).pipe(Effect.orElseSucceed(() => resolved));
+  return [{ directory: canonical, database: null, identity: canonical }];
 });
 
 export type KiloUsageReaderEnv = FileSystem.FileSystem | Path.Path;
@@ -243,9 +262,11 @@ export const kiloUsageReader: ProviderUsageReader<AcpRegistrySettings, KiloUsage
   }) {
     const kiloSettings = instances.filter(isKiloInstance);
     if (kiloSettings.length === 0) return [];
-    const roots = new Set<string>();
+    const roots = new Map<string, KiloScanRoot>();
     for (const instance of kiloSettings) {
-      for (const root of yield* resolveKiloDataDirs(instance.environment)) roots.add(root);
+      for (const root of yield* resolveKiloDataDirs(instance.environment)) {
+        roots.set(root.identity, root);
+      }
     }
     const filterFiles = (
       files: readonly { readonly path: string; readonly records: readonly UsageRecord[] }[],
@@ -267,9 +288,10 @@ export const kiloUsageReader: ProviderUsageReader<AcpRegistrySettings, KiloUsage
     });
     const nowMs = yield* Clock.currentTimeMillis;
     return yield* Effect.forEach(
-      roots,
-      (dir) =>
+      roots.values(),
+      (root) =>
         Effect.gen(function* () {
+          const dir = root.identity;
           const cached = rootScanCache.get(dir);
           const covers = cached !== undefined && cached.coveredSinceMs <= windowStartMs;
           if (
@@ -283,7 +305,7 @@ export const kiloUsageReader: ProviderUsageReader<AcpRegistrySettings, KiloUsage
           if (covers && fromMemory === true) {
             return fromCache(dir, cached, true);
           }
-          const result = yield* readKiloUsage(dir, windowStartMs);
+          const result = yield* readKiloUsage(root, windowStartMs);
           if (result.partial) {
             rootScanCache.delete(dir);
           } else {

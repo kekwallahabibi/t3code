@@ -226,4 +226,129 @@ describe("kiloUsageReader", () => {
       assert.strictEqual(refreshing?.files?.[0]?.records.length, 1);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect("does not treat a local instance as Kilo from its agent ID alone", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "kilo-usage-test-" });
+      if (kiloUsageReader.kind !== "scan") throw new Error("Expected a Kilo scan reader");
+      const sources = yield* kiloUsageReader
+        .scan({
+          instances: [
+            {
+              instanceId: ProviderInstanceId.make("acp"),
+              config: decodeSettings({
+                source: "local",
+                agentId: "kilo",
+                commandPath: "/opt/bin/other",
+              }),
+              environment: { XDG_DATA_HOME: path.join(home, "xdg") },
+              configured: true,
+            },
+          ],
+          settings: DEFAULT_SERVER_SETTINGS,
+          windowStartMs: 0,
+          retentionCutoffMs: 0,
+          awaitRefresh: true,
+        })
+        .pipe(
+          Effect.provideService(HostProcess.Environment, {}),
+          Effect.provideService(HostProcess.HomeDirectory, home),
+        );
+      assert.deepStrictEqual(sources, []);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("scans the KILO_DB database when it overrides the default path", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "kilo-usage-test-" });
+      const dataHome = path.join(home, "xdg");
+      const customDir = path.join(home, "custom");
+      yield* fileSystem.makeDirectory(customDir, { recursive: true });
+      const customDb = path.join(customDir, "history.db");
+      writeKiloDatabase(customDb, [
+        { id: "msg-1", time: 1_780_000_000_000, data: assistantMessage },
+      ]);
+      if (kiloUsageReader.kind !== "scan") throw new Error("Expected a Kilo scan reader");
+      const [source] = yield* kiloUsageReader
+        .scan({
+          instances: [
+            {
+              instanceId: ProviderInstanceId.make("kilo"),
+              config: decodeSettings({ agentId: "kilo" }),
+              environment: { XDG_DATA_HOME: dataHome, KILO_DB: customDb },
+              configured: true,
+            },
+          ],
+          settings: DEFAULT_SERVER_SETTINGS,
+          windowStartMs: 0,
+          retentionCutoffMs: 0,
+          awaitRefresh: true,
+        })
+        .pipe(
+          Effect.provideService(HostProcess.Environment, {}),
+          Effect.provideService(HostProcess.HomeDirectory, home),
+        );
+      const canonicalDb = path.join(yield* fileSystem.realPath(customDir), "history.db");
+      assert.strictEqual(source?.status, "ok");
+      assert.strictEqual(source?.dir, canonicalDb);
+      assert.strictEqual(source?.files?.length, 1);
+      assert.strictEqual(source?.files?.[0]?.path, canonicalDb);
+      assert.strictEqual(source?.files?.[0]?.records[0]?.dedupeKey, "kilo:msg-1");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("keeps a later copy of a message so the aggregator can merge it", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "kilo-usage-test-" });
+      const dataHome = path.join(home, "xdg");
+      const kiloDir = path.join(dataHome, "kilo");
+      yield* fileSystem.makeDirectory(kiloDir, { recursive: true });
+      writeKiloDatabase(path.join(kiloDir, "kilo.db"), [
+        {
+          id: "msg-1",
+          time: 1_780_000_000_000,
+          data: { ...assistantMessage, tokens: { input: 10, output: 1 } },
+        },
+      ]);
+      writeKiloDatabase(path.join(kiloDir, "kilo-extra.db"), [
+        {
+          id: "msg-1",
+          time: 1_780_000_000_000,
+          data: { ...assistantMessage, tokens: { input: 100, output: 20 } },
+        },
+      ]);
+      if (kiloUsageReader.kind !== "scan") throw new Error("Expected a Kilo scan reader");
+      const [source] = yield* kiloUsageReader
+        .scan({
+          instances: [
+            {
+              instanceId: ProviderInstanceId.make("kilo"),
+              config: decodeSettings({ agentId: "kilo" }),
+              environment: { XDG_DATA_HOME: dataHome },
+              configured: true,
+            },
+          ],
+          settings: DEFAULT_SERVER_SETTINGS,
+          windowStartMs: 0,
+          retentionCutoffMs: 0,
+          awaitRefresh: true,
+        })
+        .pipe(
+          Effect.provideService(HostProcess.Environment, {}),
+          Effect.provideService(HostProcess.HomeDirectory, home),
+        );
+      const records = source?.files?.flatMap((file) => file.records) ?? [];
+      assert.strictEqual(records.length, 2);
+      assert.deepStrictEqual(
+        records.map((record) => record.totals.uncachedInputTokens),
+        [10, 100],
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });
